@@ -1,0 +1,166 @@
+name: airline-ticketing-m0
+
+x-app-env: &app-env
+  DB_ENGINE: postgres
+  POSTGRES_DB: ${POSTGRES_DB:-airline}
+  POSTGRES_USER: ${POSTGRES_USER:-airline}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-airline}
+  POSTGRES_HOST: db
+  POSTGRES_PORT: "5432"
+  REDIS_CACHE_URL: redis://redis:6379/1
+  CELERY_BROKER_URL: redis://redis:6379/0
+  CELERY_RESULT_BACKEND: redis://redis:6379/2
+  APP_JWT_SECRET: ${APP_JWT_SECRET:-dev-jwt-secret-change-me}
+  APP_JWT_EXPIRE_HOURS: "24"
+  FLIGHT_SEARCH_CACHE_TTL_SECONDS: ${FLIGHT_SEARCH_CACHE_TTL_SECONDS:-15}
+  FLIGHT_SEARCH_CACHE_LOCK_SECONDS: ${FLIGHT_SEARCH_CACHE_LOCK_SECONDS:-5}
+  FLIGHT_SEARCH_CACHE_POLL_RETRIES: ${FLIGHT_SEARCH_CACHE_POLL_RETRIES:-3}
+  FLIGHT_SEARCH_CACHE_POLL_INTERVAL_MS: ${FLIGHT_SEARCH_CACHE_POLL_INTERVAL_MS:-75}
+  SEARCH_HEAT_TTL_SECONDS: ${SEARCH_HEAT_TTL_SECONDS:-21600}
+  OFFER_QUOTE_TTL_SECONDS: ${OFFER_QUOTE_TTL_SECONDS:-600}
+  OFFER_DEFAULT_CURRENCY: ${OFFER_DEFAULT_CURRENCY:-CNY}
+  HOLD_BACKEND: ${HOLD_BACKEND:-auto}
+  HOLD_TTL_SECONDS: ${HOLD_TTL_SECONDS:-900}
+  HOLD_REDIS_URL: ${HOLD_REDIS_URL:-redis://redis:6379/1}
+  ORDER_DEFAULT_PAYMENT_PROVIDER: ${ORDER_DEFAULT_PAYMENT_PROVIDER:-MOCK_PAY}
+  ORDER_PAYMENT_INTENT_TTL_SECONDS: ${ORDER_PAYMENT_INTENT_TTL_SECONDS:-900}
+  ORDER_TICKETING_INLINE_FALLBACK: ${ORDER_TICKETING_INLINE_FALLBACK:-1}
+  CELERY_TASK_ALWAYS_EAGER: ${CELERY_TASK_ALWAYS_EAGER:-0}
+  CELERY_TASK_EAGER_PROPAGATES: ${CELERY_TASK_EAGER_PROPAGATES:-1}
+  JOURNEY_CHECKIN_OPEN_HOURS: ${JOURNEY_CHECKIN_OPEN_HOURS:-48}
+  JOURNEY_CHECKIN_CLOSE_MINUTES: ${JOURNEY_CHECKIN_CLOSE_MINUTES:-45}
+  PRICING_ENABLE_ML: ${PRICING_ENABLE_ML:-1}
+  PRICING_MIN_TRAIN_ROWS: ${PRICING_MIN_TRAIN_ROWS:-120}
+  PRICING_ONLINE_SIGNAL_TTL_SECONDS: ${PRICING_ONLINE_SIGNAL_TTL_SECONDS:-30}
+  PRICING_MODEL_DIR: /app/runtime/pricing_models
+  AGENT_DEFAULT_SESSION_TITLE: ${AGENT_DEFAULT_SESSION_TITLE:-Booking Assistant}
+  METRICS_CELERY_QUEUES: ${METRICS_CELERY_QUEUES:-celery}
+  METRICS_PATH: ${METRICS_PATH:-/metrics}
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-airline}
+      POSTGRES_USER: ${POSTGRES_USER:-airline}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-airline}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  backend:
+    build:
+      context: ./backend
+    command: ["python", "manage.py", "runserver", "0.0.0.0:8000"]
+    entrypoint: ["/app/entrypoint.sh"]
+    environment:
+      <<: *app-env
+      DJANGO_DEBUG: "1"
+      DJANGO_ALLOWED_HOSTS: "*"
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  celery_worker:
+    build:
+      context: ./backend
+    command: ["celery", "-A", "config", "worker", "-l", "info"]
+    entrypoint: ["/app/entrypoint.sh"]
+    environment:
+      <<: *app-env
+    volumes:
+      - ./backend:/app
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  celery_beat:
+    build:
+      context: ./backend
+    command: ["celery", "-A", "config", "beat", "-l", "info"]
+    entrypoint: ["/app/entrypoint.sh"]
+    environment:
+      <<: *app-env
+    volumes:
+      - ./backend:/app
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:latest
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=15d"
+      - "--web.enable-lifecycle"
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    depends_on:
+      backend:
+        condition: service_started
+
+  grafana:
+    image: grafana/grafana:latest
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GF_SECURITY_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GF_SECURITY_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./monitoring/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./monitoring/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      prometheus:
+        condition: service_started
+
+  locust:
+    image: locustio/locust:latest
+    command: ["-f", "/mnt/locust/locustfile.py", "--config", "/mnt/locust/locust.conf"]
+    environment:
+      LOCUST_HOST: http://backend:8000
+      LOCUST_ROUTE_MATRIX: ${LOCUST_ROUTE_MATRIX:-PVG-HND,SHA-PEK,PEK-SHA,SFO-LAX,LAX-SFO}
+      LOCUST_TIMEZONE: ${LOCUST_TIMEZONE:-Asia/Shanghai}
+    ports:
+      - "8089:8089"
+    volumes:
+      - ./scripts/loadtest:/mnt/locust
+    depends_on:
+      backend:
+        condition: service_started
+
+volumes:
+  pgdata:
+  prometheus_data:
+  grafana_data:
